@@ -21,7 +21,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: egypt-flight-hotel-monitor
+  group: egypt-flight-hotel-monitor-v2
   cancel-in-progress: false
 
 jobs:
