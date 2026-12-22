@@ -117,10 +117,10 @@ class Settings:
 
 
 def rules_for(settings: Settings) -> list[Rule]:
-    rules = [Rule('туда', 'MOW', 'SSH', date(2026, 10, 16), date(2026, 10, 20))]
-    # Обратный рейс только из Шарм-эль-Шейха, не из других городов Египта.
-    rules.append(Rule('обратно', 'SSH', 'MOW', date(2026, 10, 29), date(2026, 11, 1)))
-    return rules
+    return [
+        Rule('туда', 'MOW', 'SSH', date(2026, 12, 29), date(2027, 1, 1)),
+        Rule('обратно', 'SSH', 'MOW', date(2026, 12, 29), date(2027, 1, 1)),
+    ]
 
 
 def months_in_period(first: date, last: date) -> list[str]:
@@ -192,7 +192,7 @@ def parse_deals(payload: dict, rule: Rule, max_price: int, today: date) -> list[
                 continue
             price = int(raw_price)
             transfers = int(raw_transfers)
-            if price <= 0 or price >= max_price or transfers < 0 or price != float(raw_price):
+            if price <= 0 or price > max_price or transfers < 0 or price != float(raw_price):
                 continue
         except (TypeError, ValueError, OverflowError):
             continue
