@@ -3,7 +3,7 @@ name: Египет — билеты и отели
 on:
   schedule:
     # Каждые 5 минут, GitHub может задерживать или пропускать запуски.
-    - cron: '2/5 * * * *'
+    - cron: '3/5 * * * *'
   workflow_dispatch:
     inputs:
       mode:
