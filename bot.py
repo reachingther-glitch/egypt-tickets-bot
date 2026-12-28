@@ -101,10 +101,10 @@ class Settings:
         ))
         if not origins or any(not re.fullmatch(r'[A-Z]{3}', c) for c in origins):
             raise ValueError('EGYPT_ORIGINS должен содержать коды IATA (например, SSH,HRG)')
-        minutes = int(os.environ.get('CHECK_INTERVAL_MINUTES', '15'))
+        minutes = int(os.environ.get('CHECK_INTERVAL_MINUTES', '5'))
         if not 1 <= minutes <= 1440:
             raise ValueError('CHECK_INTERVAL_MINUTES: допустимо от 1 до 1440')
-        cap = int(os.environ.get('MAX_PRICE_RUB', '10000'))
+        cap = int(os.environ.get('MAX_PRICE_RUB', '15000'))
         if cap <= 0:
             raise ValueError('MAX_PRICE_RUB должен быть положительным')
         max_alerts = int(os.environ.get('MAX_ALERTS_PER_CHECK', '10'))
@@ -119,7 +119,7 @@ class Settings:
 def rules_for(settings: Settings) -> list[Rule]:
     return [
         Rule('туда', 'MOW', 'SSH', date(2026, 12, 29), date(2027, 1, 1)),
-        Rule('обратно', 'SSH', 'MOW', date(2026, 12, 29), date(2027, 1, 1)),
+        Rule('обратно', 'SSH', 'MOW', date(2027, 1, 4), date(2027, 1, 5)),
     ]
 
 
@@ -192,7 +192,7 @@ def parse_deals(payload: dict, rule: Rule, max_price: int, today: date) -> list[
                 continue
             price = int(raw_price)
             transfers = int(raw_transfers)
-            if price <= 0 or price > max_price or transfers < 0 or price != float(raw_price):
+            if price <= 0 or price >= max_price or transfers < 0 or price != float(raw_price):
                 continue
         except (TypeError, ValueError, OverflowError):
             continue
@@ -292,7 +292,7 @@ def deal_message(deal: Deal) -> str:
             f'в тарифе перед оплатой.\n\n'
             f'🔗 <a href="{escape(deal.link)}">Проверить билет, багаж и итоговую цену</a>\n'
             f'⚠️ Цена из кеша Travelpayouts: наличие и цена могут измениться. '
-            f'Стоимость багажа может увеличить итог свыше 10 000 ₽.')
+            'Стоимость багажа может увеличить итоговую цену.')
 
 
 class Telegram:
@@ -358,11 +358,12 @@ class Watcher:
                 self.state.put('user_id', str(uid))
                 self.state.put('chat_id', str(cid))
             self.state.put('enabled', '1')
+            outbound, inbound = rules_for(self.cfg)
             self.telegram.send(cid,
                 f'✅ Мониторинг включён. Travelpayouts проверяется каждые {self.cfg.interval_seconds // 60} минут.\n'
-                '✈️ Москва → Шарм: 16–20 октября 2026.\n'
-                '✈️ Шарм-эль-Шейх → Москва: 29 октября – 1 ноября 2026.\n'
-                '💰 Сигнал на цену строго ниже 10 000 ₽.\n'
+                f'✈️ Москва → Шарм: {outbound.start:%d.%m.%Y}–{outbound.end:%d.%m.%Y}.\n'
+                f'✈️ Шарм-эль-Шейх → Москва: {inbound.start:%d.%m.%Y}–{inbound.end:%d.%m.%Y}.\n'
+                f'💰 Сигнал на цену строго ниже {self.cfg.max_price:,} ₽.\n'
                 '🧳 Важно: API не даёт данных о багаже. '
                 'Присылаю кандидатов с обязательной пометкой «багаж не подтверждён».\n'
                 'Команды: /check, /status, /test, /pause, /resume, /help')
@@ -371,7 +372,7 @@ class Watcher:
             self.telegram.send(cid,
                 '🧪 <b>ПРИМЕР уведомления — не реальная цена</b>\n\n'
                 '✈️ Берём?\nМосква → Шарм-эль-Шейх\n'
-                '📅 16 октября — <b>7 900 ₽/чел.</b>\n'
+                '📅 29 декабря 2026 — <b>7 900 ₽/чел.</b>\n'
                 '✅ Прямой рейс\n'
                 '🧳 Багаж НЕ подтверждён.\n'
                 'Цена вымышленная; это только проверка Telegram.')
@@ -404,7 +405,7 @@ class Watcher:
                 '/start — включить\n/check — проверить сейчас\n'
                 '/status — состояние\n/test — тестовое сообщение\n'
                 '/pause — пауза\n/resume — возобновить\n'
-                'Бот присылает только кандидатов до 10 000 ₽. '
+                f'Бот присылает только кандидатов строго дешевле {self.cfg.max_price:,} ₽. '
                 'Наличие зарегистрированного багажа нужно проверить вручную.')
             return False
         if cmd.startswith('/'):
