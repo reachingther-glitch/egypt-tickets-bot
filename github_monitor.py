@@ -145,14 +145,16 @@ def check_once(cfg: Settings, tg: Telegram, chat_id: int,
     return {'requests': successes, 'errors': errors, 'matched': len(offers), 'sent': sent}
 
 
-def test_telegram(tg: Telegram, chat_id: int) -> None:
+def test_telegram(tg: Telegram, chat_id: int, cfg: Settings) -> None:
+    outbound, inbound = rules_for(cfg)
     tg.send(chat_id,
             '✅ <b>Тест успешен! GitHub подключён.</b>\n\n'
-            '⏱ Плановая проверка: примерно каждые 5 минут (GitHub может задерживать запуски).\n'
-            '✈️ Москва → Шарм-эль-Шейх: 16–20 октября 2026.\n'
-            '✈️ Шарм-эль-Шейх → Москва: 29 октября – 1 ноября 2026.\n'
+            f'⏱ Плановая проверка: примерно каждые {cfg.interval_seconds // 60} минут '
+            '(GitHub может задерживать запуски).\n'
+            f'✈️ Москва → Шарм-эль-Шейх: {outbound.start:%d.%m.%Y}–{outbound.end:%d.%m.%Y}.\n'
+            f'✈️ Шарм-эль-Шейх → Москва: {inbound.start:%d.%m.%Y}–{inbound.end:%d.%m.%Y}.\n'
             '🏨 OnlineTours: отели 4–5★, отзывы ≥ 8.0, AI/UAI.\n'
-            '💰 Сообщение о цене строго ниже 10 000 ₽.\n'
+            f'💰 Сообщение о цене строго ниже {cfg.max_price:,} ₽.\n'
             '🧳 Зарегистрированный багаж Travelpayouts Data API не подтверждает.\n\n'
             'Это ТЕСТ связи с Telegram, а не найденный билет.')
 
@@ -166,7 +168,7 @@ def main() -> int:
     chat_id = get_chat_id()
     tg = Telegram(cfg.telegram_token)
     if args.mode == 'test':
-        test_telegram(tg, chat_id)
+        test_telegram(tg, chat_id, cfg)
         LOG.info('Тестовое сообщение отправлено.')
         return 0
     # Два независимых механизма: авиабилеты по API Travelpayouts; отельные
@@ -184,8 +186,8 @@ def main() -> int:
                 errors.append('Мониторинг отелей не подключён: HOTEL_EMAIL_ENABLED=1')
             else:
                 LOG.info('Отели: email-подписки OnlineTours ещё не подключены — пропуск.')
-        elif datetime.now(ZoneInfo('Africa/Cairo')).date() > date(2026, 11, 1):
-            LOG.info('Период отелей 16.10–01.11.2026 закончился; пропуск.')
+        elif datetime.now(ZoneInfo('Africa/Cairo')).date() > date(2027, 1, 5):
+            LOG.info('Период отелей 29.12.2026–05.01.2027 закончился; пропуск.')
         else:
             try:
                 stat = poll_mailbox(lambda message: tg.send(chat_id, message))

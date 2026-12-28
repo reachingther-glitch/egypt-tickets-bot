@@ -215,10 +215,10 @@ def save_sent(hashes: set[str], path: Path = STATE_PATH) -> None:
     p.replace(path)
 
 
-def make_hotel_link(hotel: Hotel, arrival_from: str = '2026-10-16',
-                    arrival_to: str = '2026-10-20',
-                    departure_from: str = '2026-10-29',
-                    departure_to: str = '2026-11-01',
+def make_hotel_link(hotel: Hotel, arrival_from: str = '2026-12-29',
+                    arrival_to: str = '2027-01-01',
+                    departure_from: str = '2027-01-04',
+                    departure_to: str = '2027-01-05',
                     adults: int = 2) -> str:
     """Ссылка на поиск *проживания*, с гибкими датами, как у авиабилетов.
 
@@ -243,7 +243,7 @@ def hotel_message(h: Hotel) -> str:
             f'⭐ Рейтинг OnlineTours: {h.online_tours_rating:.1f}/10 '
             f'(при составлении списка)\n'
             f'🍽 В отеле встречаются тарифы «всё включено».\n'
-            f'📆 Заезд: 16–20 октября, выезд: 29 октября – 1 ноября.\n\n'
+            f'📆 Заезд: 29 декабря 2026 – 1 января 2027, выезд: 4–5 января 2027.\n\n'
             f'⚠️ <b>Это сигнал из письма, не подтверждённая цена номера!</b> '
             f'Проверь в открывшемся поиске точные даты, питание, количество гостей '
             f'и вариант <b>«Проживание», без перелёта</b>.\n'
