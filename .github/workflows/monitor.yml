@@ -2,14 +2,17 @@ name: Египет — билеты и отели
 
 on:
   schedule:
-    # GitHub запускает расписание когда ему удобно: в декабре выходило 1–2 раза в сутки.
-    # Поэтому каждый запуск дежурит WATCH_MINUTES минут и сам проверяет цены
-    # каждые CHECK_INTERVAL_MINUTES. Запуск, пришедший во время дежурства, ждёт его конца.
+    # Расписание здесь только страховка: GitHub запускает его когда ему удобно
+    # (в декабре 1–2 раза в сутки). Оно поднимет бота, если цепочка дежурств прервётся.
     - cron: '7,37 * * * *'
+  # Дежурство длится WATCH_MINUTES (у GitHub предел 6 часов на запуск) и в конце
+  # само запускает следующее. После последней даты поездки цепочка останавливается.
+  repository_dispatch:
+    types: [next-watch]
   workflow_dispatch:
     inputs:
       mode:
-        description: 'check: прислать цены сейчас, watch: дежурить 5,5 часов, test: проверить Telegram'
+        description: 'check: прислать цены сейчас, watch: дежурить постоянно, test: проверить Telegram'
         required: true
         default: check
         type: choice
@@ -23,7 +26,7 @@ permissions:
 
 concurrency:
   # Дежурство всегда одно. Ручные check и test идут отдельно и его не ждут.
-  group: egypt-${{ (github.event_name == 'schedule' || inputs.mode == 'watch') && 'watch' || github.run_id }}
+  group: egypt-${{ (github.event_name != 'workflow_dispatch' || inputs.mode == 'watch') && 'watch' || github.run_id }}
   # Ручной watch заменяет текущее дежурство, чтобы сразу подхватить новые настройки.
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
@@ -62,6 +65,21 @@ jobs:
       - name: Поставить зависимости
         run: python -m pip install -r requirements.txt
       - name: Проверка цен
+        id: monitor
         env:
           RUN_MODE: ${{ inputs.mode || 'watch' }}
         run: python github_monitor.py --mode "$RUN_MODE"
+      - name: Запустить следующее дежурство
+        if: ${{ steps.monitor.outputs.next == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type=next-watch; then
+              echo "Следующее дежурство поставлено в очередь."
+              exit 0
+            fi
+            sleep $((attempt * 20))
+          done
+          echo "::error::Не удалось запустить следующее дежурство, его поднимет расписание."
+          exit 1
