@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -27,7 +27,7 @@ LOG = logging.getLogger('egypt_gh_monitor')
 HOME = Path(__file__).resolve().parent
 STATE_FILE = HOME / 'state' / 'sent_prices.json'
 ANY_PRICE = 10 ** 9  # Собираем все цены, порог применяем отдельно: нужны для сводки.
-MAX_FAILED_CHECKS = 3
+ALERT_AFTER_FAILURES = 3
 
 
 def get_chat_id() -> int:
@@ -223,31 +223,49 @@ def push_history() -> None:
         git('push', '-q')
 
 
+def notify(tg: Telegram, chat_id: int, message: str) -> None:
+    """Служебное сообщение: если Telegram недоступен, дежурство не прерываем."""
+    try:
+        tg.send(chat_id, message)
+    except Exception as exc:
+        LOG.warning('Не удалось написать в Telegram: %s', exc)
+
+
+def request_next_watch() -> None:
+    """Просим workflow запустить следующее дежурство (шаг «Запустить следующее дежурство»)."""
+    output = os.environ.get('GITHUB_OUTPUT')
+    if output:
+        with open(output, 'a', encoding='utf-8') as handle:
+            handle.write('next=true\n')
+
+
 def watch(cfg: Settings, tg: Telegram, chat_id: int, minutes: int, *, check, persist=push_history,
           sleep=time.sleep, clock=time.monotonic, today=today_now) -> int:
     """Дежурство: проверки каждые CHECK_INTERVAL_MINUTES, пока не выйдет время запуска.
 
     GitHub запускает расписание редко и нерегулярно, поэтому один запуск
-    делает много проверок подряд, а не одну.
+    делает много проверок подряд, а не одну. Сбои дежурство не прерывают:
+    бот один раз предупреждает о них и сообщает, когда всё снова заработало.
     """
     deadline = clock() + minutes * 60
     done = failed_in_row = 0
     while query_jobs(cfg, today()):
         try:
             check()
+            if failed_in_row >= ALERT_AFTER_FAILURES:
+                notify(tg, chat_id, '✅ Проверки снова проходят, дежурю дальше.')
             failed_in_row = 0
         except Exception as exc:
             failed_in_row += 1
             LOG.error('Проверка не удалась (%s подряд): %s', failed_in_row, exc)
+            if failed_in_row == ALERT_AFTER_FAILURES:
+                notify(tg, chat_id, f'⚠️ {failed_in_row} проверки подряд не прошли, цены сейчас не вижу. '
+                                    'Продолжаю пробовать. Подробности в журнале GitHub Actions.')
         done += 1
         try:
             persist()
         except (subprocess.CalledProcessError, OSError) as exc:
             LOG.warning('Историю пока не удалось сохранить: %s', type(exc).__name__)
-        if failed_in_row >= MAX_FAILED_CHECKS:
-            tg.send(chat_id, f'⚠️ Бот остановился: {failed_in_row} проверки подряд не прошли. '
-                             'Подробности в журнале GitHub Actions.')
-            raise RuntimeError('Дежурство остановлено из-за ошибок')
         if clock() + cfg.interval_seconds > deadline:
             break
         sleep(cfg.interval_seconds)
@@ -312,11 +330,16 @@ def main() -> int:
         LOG.info('Сводка отправлена.')
         return 0
     minutes = int(os.environ.get('WATCH_MINUTES', '330'))
+    if not 30 <= minutes <= 340:
+        # Слишком короткое дежурство перезапускало бы само себя без остановки.
+        raise ValueError('WATCH_MINUTES: допустимо от 30 до 340')
     if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
-        until = datetime.now(ZoneInfo('Europe/Moscow')) + timedelta(minutes=minutes)
-        tg.send(chat_id, f'👀 Дежурю до {until:%d.%m %H:%M} МСК, проверка каждые '
+        last_day = max(rule.end for rule in rules_for(cfg))
+        tg.send(chat_id, f'👀 Дежурю без перерыва до {last_day:%d.%m.%Y}, проверка каждые '
                          f'{cfg.interval_seconds // 60} мин. Напишу, если цена ниже: {limits_text(cfg)}.')
     watch(cfg, tg, chat_id, minutes, check=lambda: check_all(cfg, tg, chat_id))
+    if query_jobs(cfg, today_now()):
+        request_next_watch()
     return 0
 
 
