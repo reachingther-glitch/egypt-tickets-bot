@@ -15,7 +15,7 @@ import signal
 import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
@@ -46,6 +46,7 @@ class Rule:
     destination: str
     start: date
     end: date
+    max_price: int
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,8 @@ class Settings:
     travelpayouts_token: str
     owner_telegram_user_id: int | None
     interval_seconds: int
-    max_price: int
+    max_price_out: int
+    max_price_back: int
     max_alerts_per_check: int
     egypt_origins: tuple[str, ...]
     state_db: Path
@@ -104,32 +106,33 @@ class Settings:
         minutes = int(os.environ.get('CHECK_INTERVAL_MINUTES', '5'))
         if not 1 <= minutes <= 1440:
             raise ValueError('CHECK_INTERVAL_MINUTES: допустимо от 1 до 1440')
-        cap = int(os.environ.get('MAX_PRICE_RUB', '15000'))
-        if cap <= 0:
-            raise ValueError('MAX_PRICE_RUB должен быть положительным')
+        # Пороги «туда» и «обратно» раздельные; если не заданы — общий MAX_PRICE_RUB.
+        common = os.environ.get('MAX_PRICE_RUB', '').strip() or '15000'
+        cap_out = int(os.environ.get('MAX_PRICE_OUT_RUB', '').strip() or common)
+        cap_back = int(os.environ.get('MAX_PRICE_BACK_RUB', '').strip() or common)
+        if cap_out <= 0 or cap_back <= 0:
+            raise ValueError('Порог цены должен быть положительным')
         max_alerts = int(os.environ.get('MAX_ALERTS_PER_CHECK', '10'))
         if not 1 <= max_alerts <= 30:
             raise ValueError('MAX_ALERTS_PER_CHECK: допустимо от 1 до 30')
         db = Path(os.environ.get('STATE_DB', 'state/flight_watch.sqlite3'))
         if not db.is_absolute():
             db = Path(__file__).resolve().parent / db
-        return cls(tg, tp, owner, minutes * 60, cap, max_alerts, origins, db)
+        return cls(tg, tp, owner, minutes * 60, cap_out, cap_back, max_alerts, origins, db)
 
 
 def rules_for(settings: Settings) -> list[Rule]:
     return [
-        Rule('туда', 'MOW', 'SSH', date(2026, 12, 29), date(2027, 1, 1)),
-        Rule('обратно', 'SSH', 'MOW', date(2027, 1, 4), date(2027, 1, 5)),
+        Rule('туда', 'MOW', 'SSH', date(2026, 12, 29), date(2027, 1, 1), settings.max_price_out),
+        Rule('обратно', 'SSH', 'MOW', date(2027, 1, 4), date(2027, 1, 5), settings.max_price_back),
     ]
 
 
-def months_in_period(first: date, last: date) -> list[str]:
-    out = []
-    year, month = first.year, first.month
-    while (year, month) <= (last.year, last.month):
-        out.append(f'{year:04d}-{month:02d}')
-        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
-    return out
+def days_in_period(first: date, last: date) -> list[str]:
+    # Запрашиваем каждый день отдельно: при one_way=true Travelpayouts возвращает
+    # ОДИН самый дешёвый билет на запрос. Запрос за месяц отдавал билет на
+    # чужую дату, и нужные дни бот не видел.
+    return [(first + timedelta(days=n)).isoformat() for n in range((last - first).days + 1)]
 
 
 def parse_departure(raw: object, origin: str) -> datetime | None:
@@ -183,6 +186,8 @@ def parse_deals(payload: dict, rule: Rule, max_price: int, today: date) -> list[
         departure = parse_departure(row.get('departure_at'), orig)
         if departure is None or not (max(rule.start, today) <= departure.date() <= rule.end):
             continue  # Обязательно: Travelpayouts может вернуть ближайшую ЧУЖУЮ дату.
+        if departure.tzinfo and departure <= datetime.now(departure.tzinfo):
+            continue  # Сегодняшний рейс, который уже улетел.
         if row.get('return_at'):
             continue  # Только билеты в одну сторону.
         try:
@@ -221,10 +226,10 @@ class Travelpayouts:
             'User-Agent': 'PrivateFlightWatch/1.0 (Travelpayouts Data API)',
         })
 
-    def fetch(self, rule: Rule, month: str, direct: bool) -> dict:
+    def fetch(self, rule: Rule, day: str, direct: bool) -> dict:
         params = {
             'origin': rule.origin, 'destination': rule.destination,
-            'departure_at': month, 'one_way': 'true',
+            'departure_at': day, 'one_way': 'true',
             'direct': 'true' if direct else 'false',
             'currency': 'rub', 'market': 'ru',
             'sorting': 'price', 'limit': 1000, 'page': 1,
@@ -269,6 +274,14 @@ class State:
                            alerted_at=excluded.alerted_at''',
                         (deal.flight_key, deal.price, datetime.now().isoformat()))
         self.db.commit()
+
+
+def rub(price: int) -> str:
+    return f'{price:,}'.replace(',', ' ') + ' ₽'
+
+
+def limits_text(cfg: Settings) -> str:
+    return f'туда {rub(cfg.max_price_out)}, обратно {rub(cfg.max_price_back)}'
 
 
 def escape(value: object) -> str:
@@ -363,7 +376,7 @@ class Watcher:
                 f'✅ Мониторинг включён. Travelpayouts проверяется каждые {self.cfg.interval_seconds // 60} минут.\n'
                 f'✈️ Москва → Шарм: {outbound.start:%d.%m.%Y}–{outbound.end:%d.%m.%Y}.\n'
                 f'✈️ Шарм-эль-Шейх → Москва: {inbound.start:%d.%m.%Y}–{inbound.end:%d.%m.%Y}.\n'
-                f'💰 Сигнал на цену строго ниже {self.cfg.max_price:,} ₽.\n'
+                f'💰 Сигнал на цену строго ниже: {limits_text(self.cfg)}.\n'
                 '🧳 Важно: API не даёт данных о багаже. '
                 'Присылаю кандидатов с обязательной пометкой «багаж не подтверждён».\n'
                 'Команды: /check, /status, /test, /pause, /resume, /help')
@@ -395,7 +408,7 @@ class Watcher:
             self.telegram.send(cid,
                 f'📊 Мониторинг: {active}.\n'
                 f'Периодичность: {self.cfg.interval_seconds // 60} мин.\n'
-                f'Порог: строго менее {self.cfg.max_price:,} ₽.\n'
+                f'Порог: строго ниже {limits_text(self.cfg)}.\n'
                 f'Египетские аэропорты: {", ".join(self.cfg.egypt_origins)}\n'
                 f'Последняя проверка: {last}\n'
                 '🧳 Багаж: подлежит проверке по ссылке.')
@@ -405,7 +418,7 @@ class Watcher:
                 '/start — включить\n/check — проверить сейчас\n'
                 '/status — состояние\n/test — тестовое сообщение\n'
                 '/pause — пауза\n/resume — возобновить\n'
-                f'Бот присылает только кандидатов строго дешевле {self.cfg.max_price:,} ₽. '
+                f'Бот присылает только кандидатов строго дешевле: {limits_text(self.cfg)}. '
                 'Наличие зарегистрированного багажа нужно проверить вручную.')
             return False
         if cmd.startswith('/'):
@@ -422,12 +435,12 @@ class Watcher:
                 'Europe/Moscow' if rule.origin in MOSCOW_CODES else 'Africa/Cairo')).date()
             if local_today > rule.end:
                 continue
-            for month in months_in_period(max(local_today, rule.start), rule.end):
+            for day in days_in_period(max(local_today, rule.start), rule.end):
                 for direct in (True, False):
                     try:
-                        data = self.api.fetch(rule, month, direct)
+                        data = self.api.fetch(rule, day, direct)
                         completed += 1
-                        for deal in parse_deals(data, rule, self.cfg.max_price, local_today):
+                        for deal in parse_deals(data, rule, rule.max_price, local_today):
                             # Не путать фильтр direct=true с API, который его проигнорировал.
                             if direct and deal.transfers != 0:
                                 continue
@@ -438,7 +451,7 @@ class Watcher:
                         errors += 1
                         # Чувствительные данные/URL исключены из лога.
                         LOG.warning('Не удалось проверить %s %s %s direct=%s (%s)',
-                                    rule.origin, rule.destination, month, direct,
+                                    rule.origin, rule.destination, day, direct,
                                     type(exc).__name__)
                     time.sleep(0.08)
         if not completed and errors:
@@ -463,7 +476,7 @@ class Watcher:
         if manual:
             self.telegram.send(cid,
                 f'✅ Проверка завершена. Запросов: {completed}. Ошибок: {errors}.\n'
-                f'Кандидатов ниже {self.cfg.max_price:,} ₽ в кеше: {len(collected)}.\n'
+                f'Кандидатов ниже порога ({limits_text(self.cfg)}) в кеше: {len(collected)}.\n'
                 f'Новых уведомлений: {sent}.\n'
                 'Багаж в Data API не указан — проверяйте тариф на сайте.')
         LOG.info('Проверка: запросов %s, ошибок %s, предложений %s, уведомлений %s',

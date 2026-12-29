@@ -10,18 +10,24 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from bot import (MOSCOW_CODES, Deal, Rule, Settings, Telegram, Travelpayouts,
-                 deal_message, months_in_period, parse_deals, rules_for)
-from hotel_alerts import credentials_enabled, poll_mailbox, load_watchlist
+from bot import (MONTHS_RU, MOSCOW_CODES, Deal, Rule, Settings, Telegram, Travelpayouts,
+                 days_in_period, deal_message, escape, limits_text, normalize_link,
+                 parse_deals, rub, rules_for)
+from hotel_alerts import credentials_enabled, poll_mailbox
 
 LOG = logging.getLogger('egypt_gh_monitor')
-STATE_FILE = Path(__file__).resolve().parent / 'state' / 'sent_prices.json'
+HOME = Path(__file__).resolve().parent
+STATE_FILE = HOME / 'state' / 'sent_prices.json'
+ANY_PRICE = 10 ** 9  # Собираем все цены, порог применяем отдельно: нужны для сводки.
+MAX_FAILED_CHECKS = 3
 
 
 def get_chat_id() -> int:
@@ -60,25 +66,30 @@ def save_history(offers: dict[str, int], path: Path = STATE_FILE) -> None:
     tmp.replace(path)
 
 
-def query_jobs(cfg: Settings, today_by_origin: dict[str, date]) -> list[tuple[Rule, str, bool, date, int]]:
+def today_now() -> dict[str, date]:
+    return {'MOW': datetime.now(ZoneInfo('Europe/Moscow')).date(),
+            'EG': datetime.now(ZoneInfo('Africa/Cairo')).date()}
+
+
+def query_jobs(cfg: Settings, today_by_origin: dict[str, date]) -> list[tuple[Rule, str, bool, date]]:
     jobs = []
     for rule in rules_for(cfg):
         today = today_by_origin['MOW'] if rule.origin in MOSCOW_CODES else today_by_origin['EG']
         if today > rule.end:
             continue
-        for month in months_in_period(max(today, rule.start), rule.end):
+        for day in days_in_period(max(today, rule.start), rule.end):
             for direct in (True, False):
-                jobs.append((rule, month, direct, today, cfg.max_price))
+                jobs.append((rule, day, direct, today))
     return jobs
 
 
-def fetch_one(token: str, task: tuple[Rule, str, bool, date, int]) -> list[Deal]:
-    rule, month, direct, today, max_price = task
+def fetch_one(token: str, task: tuple[Rule, str, bool, date]) -> list[Deal]:
+    rule, day, direct, today = task
     # Собственная Session в потоке: не делим requests.Session между потоками.
     api = Travelpayouts(token)
     try:
-        payload = api.fetch(rule, month, direct)
-        deals = parse_deals(payload, rule, max_price, today)
+        payload = api.fetch(rule, day, direct)
+        deals = parse_deals(payload, rule, ANY_PRICE, today)
         # Учитываем, что API иногда может вернуть запись с пересадкой на direct=true.
         return [d for d in deals if not direct or d.transfers == 0]
     finally:
@@ -88,12 +99,8 @@ def fetch_one(token: str, task: tuple[Rule, str, bool, date, int]) -> list[Deal]
 def scan(cfg: Settings, *, api_fetch=fetch_one,
          today_by_origin: dict[str, date] | None = None,
          max_workers: int = 5) -> tuple[list[Deal], int, int]:
-    if today_by_origin is None:
-        today_by_origin = {
-            'MOW': datetime.now(ZoneInfo('Europe/Moscow')).date(),
-            'EG': datetime.now(ZoneInfo('Africa/Cairo')).date(),
-        }
-    jobs = query_jobs(cfg, today_by_origin)
+    """Все найденные билеты на нужные даты, без учёта порога цены."""
+    jobs = query_jobs(cfg, today_by_origin or today_now())
     if not jobs:
         return [], 0, 0
     offers: dict[str, Deal] = {}
@@ -101,13 +108,11 @@ def scan(cfg: Settings, *, api_fetch=fetch_one,
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         future_to_job = {pool.submit(api_fetch, cfg.travelpayouts_token, job): job for job in jobs}
         for future in as_completed(future_to_job):
-            rule, month, direct, _today, _max_price = future_to_job[future]
+            rule, day, direct, _today = future_to_job[future]
             try:
                 found = future.result()
                 successes += 1
                 for deal in found:
-                    if deal.price >= cfg.max_price:
-                        continue
                     old = offers.get(deal.flight_key)
                     if old is None or deal.price < old.price:
                         offers[deal.flight_key] = deal
@@ -115,7 +120,7 @@ def scan(cfg: Settings, *, api_fetch=fetch_one,
                 errors += 1
                 # Не печатаем запросы/ответы/токены, даже в исключениях.
                 LOG.warning('Ошибка Travelpayouts: %s → %s, %s direct=%s (%s)',
-                            rule.origin, rule.destination, month, direct,
+                            rule.origin, rule.destination, day, direct,
                             type(exc).__name__)
     if errors and not successes:
         raise RuntimeError('Ни один запрос Travelpayouts не прошёл. Проверьте токен и доступность API.')
@@ -127,7 +132,8 @@ def check_once(cfg: Settings, tg: Telegram, chat_id: int,
                *, history_path: Path = STATE_FILE, api_fetch=fetch_one,
                today_by_origin: dict[str, date] | None = None) -> dict[str, int]:
     history = load_history(history_path)
-    offers, successes, errors = scan(cfg, api_fetch=api_fetch, today_by_origin=today_by_origin)
+    found, successes, errors = scan(cfg, api_fetch=api_fetch, today_by_origin=today_by_origin)
+    offers = [d for d in found if d.price < d.rule.max_price]
     sent = 0
     for deal in offers:
         if sent >= cfg.max_alerts_per_check:
@@ -140,28 +146,158 @@ def check_once(cfg: Settings, tg: Telegram, chat_id: int,
         # После КАЖДОЙ успешной отправки сохраняем файл для последующего git-коммита.
         save_history(history, history_path)
         sent += 1
-    LOG.info('Запросов: %s. Ошибок: %s. Подходящих вариантов: %s. Новых уведомлений: %s.',
-             successes, errors, len(offers), sent)
+    LOG.info('Запросов: %s. Ошибок: %s. Билетов на ваши даты: %s. Ниже порога: %s. '
+             'Новых уведомлений: %s.', successes, errors, len(found), len(offers), sent)
+    for deal in cheapest_by_day(found).values():
+        LOG.info('  %s %s: от %s ₽', deal.rule.name, deal.departure.date(), deal.price)
     return {'requests': successes, 'errors': errors, 'matched': len(offers), 'sent': sent}
+
+
+def cheapest_by_day(deals: list[Deal]) -> dict[tuple[str, date], Deal]:
+    best: dict[tuple[str, date], Deal] = {}
+    for deal in sorted(deals, key=lambda d: (d.rule.name != 'туда', d.departure.date(), d.price)):
+        best.setdefault((deal.rule.name, deal.departure.date()), deal)
+    return best
+
+
+def summary_message(cfg: Settings, deals: list[Deal], errors: int,
+                    today_by_origin: dict[str, date]) -> str:
+    """Ответ на ручную проверку: самая низкая цена на каждый день, даже выше порога."""
+    best = cheapest_by_day(deals)
+    lines = ['🔎 <b>Проверил. Самые низкие цены на ваши даты</b>']
+    below = 0
+    for rule in rules_for(cfg):
+        today = today_by_origin['MOW'] if rule.origin in MOSCOW_CODES else today_by_origin['EG']
+        if today > rule.end:
+            continue
+        title = ('Москва → Шарм-эль-Шейх' if rule.name == 'туда' else 'Шарм-эль-Шейх → Москва')
+        lines += ['', f'✈️ <b>{title}</b> (порог {rub(rule.max_price)})']
+        for iso in days_in_period(max(today, rule.start), rule.end):
+            day = date.fromisoformat(iso)
+            label = f'{day.day} {MONTHS_RU[day.month]}'
+            deal = best.get((rule.name, day))
+            if deal is None:
+                url = normalize_link(None, rule.origin, rule.destination, day)
+                lines.append(f'{label}: в базе нет цен, <a href="{escape(url)}">искать на сайте</a>')
+                continue
+            stops = 'прямой' if deal.transfers == 0 else f'пересадок: {deal.transfers}'
+            mark = ''
+            if deal.price < rule.max_price:
+                mark, below = '🔥 ', below + 1
+            lines.append(f'{mark}{label}: <a href="{escape(deal.link)}">{rub(deal.price)}</a>, {stops}')
+    lines += ['', f'Дней с ценой ниже порога: {below}.']
+    if errors:
+        lines.append(f'⚠️ Часть запросов не прошла: {errors}.')
+    lines.append('Цены за одного, в одну сторону, багаж не учтён. Это то, что находили '
+                 'пользователи Aviasales за последние 48 часов, на сайте цена может отличаться.')
+    return '\n'.join(lines)
+
+
+def send_summary(cfg: Settings, tg: Telegram, chat_id: int, *, api_fetch=fetch_one,
+                 today_by_origin: dict[str, date] | None = None) -> None:
+    today = today_by_origin or today_now()
+    if not query_jobs(cfg, today):
+        tg.send(chat_id, 'Даты поездки прошли, искать больше нечего.')
+        return
+    deals, _successes, errors = scan(cfg, api_fetch=api_fetch, today_by_origin=today)
+    tg.send(chat_id, summary_message(cfg, deals, errors, today))
+
+
+def push_history() -> None:
+    """Сразу сохраняем историю в репозиторий, чтобы следующий запуск не прислал повторы."""
+    def git(*args: str, check: bool = True) -> int:
+        return subprocess.run(['git', *args], cwd=HOME, check=check).returncode
+
+    files = [f for f in ('state/sent_prices.json', 'state/hotel_email_ids.json') if (HOME / f).is_file()]
+    if files:
+        git('add', '--', *files)
+    if git('diff', '--cached', '--quiet', check=False) != 0:
+        git('-c', 'user.name=github-actions[bot]',
+            '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+            'commit', '-q', '-m', 'Сохранить историю цен и отельных оповещений [skip ci]')
+    # Коммит мог остаться с прошлого круга, если тогда не прошёл push.
+    if git('diff', '--quiet', '@{upstream}', 'HEAD', check=False) != 0:
+        git('-c', 'user.name=github-actions[bot]',
+            '-c', 'user.email=41898282+github-actions[bot]@users.noreply.github.com',
+            'pull', '-q', '--rebase')
+        git('push', '-q')
+
+
+def watch(cfg: Settings, tg: Telegram, chat_id: int, minutes: int, *, check, persist=push_history,
+          sleep=time.sleep, clock=time.monotonic, today=today_now) -> int:
+    """Дежурство: проверки каждые CHECK_INTERVAL_MINUTES, пока не выйдет время запуска.
+
+    GitHub запускает расписание редко и нерегулярно, поэтому один запуск
+    делает много проверок подряд, а не одну.
+    """
+    deadline = clock() + minutes * 60
+    done = failed_in_row = 0
+    while query_jobs(cfg, today()):
+        try:
+            check()
+            failed_in_row = 0
+        except Exception as exc:
+            failed_in_row += 1
+            LOG.error('Проверка не удалась (%s подряд): %s', failed_in_row, exc)
+        done += 1
+        try:
+            persist()
+        except (subprocess.CalledProcessError, OSError) as exc:
+            LOG.warning('Историю пока не удалось сохранить: %s', type(exc).__name__)
+        if failed_in_row >= MAX_FAILED_CHECKS:
+            tg.send(chat_id, f'⚠️ Бот остановился: {failed_in_row} проверки подряд не прошли. '
+                             'Подробности в журнале GitHub Actions.')
+            raise RuntimeError('Дежурство остановлено из-за ошибок')
+        if clock() + cfg.interval_seconds > deadline:
+            break
+        sleep(cfg.interval_seconds)
+    else:
+        LOG.info('Даты поездки прошли, дежурить больше незачем.')
+    LOG.info('Дежурство закончено, проверок: %s.', done)
+    return done
 
 
 def test_telegram(tg: Telegram, chat_id: int, cfg: Settings) -> None:
     outbound, inbound = rules_for(cfg)
     tg.send(chat_id,
             '✅ <b>Тест успешен! GitHub подключён.</b>\n\n'
-            f'⏱ Плановая проверка: примерно каждые {cfg.interval_seconds // 60} минут '
-            '(GitHub может задерживать запуски).\n'
+            f'⏱ Во время дежурства (watch) проверка каждые {cfg.interval_seconds // 60} мин.\n'
             f'✈️ Москва → Шарм-эль-Шейх: {outbound.start:%d.%m.%Y}–{outbound.end:%d.%m.%Y}.\n'
             f'✈️ Шарм-эль-Шейх → Москва: {inbound.start:%d.%m.%Y}–{inbound.end:%d.%m.%Y}.\n'
-            '🏨 OnlineTours: отели 4–5★, отзывы ≥ 8.0, AI/UAI.\n'
-            f'💰 Сообщение о цене строго ниже {cfg.max_price:,} ₽.\n'
+            f'🏨 Отели OnlineTours: {"включены" if credentials_enabled() else "выключены, почта не подключена"}.\n'
+            f'💰 Сообщение о цене строго ниже: {limits_text(cfg)}.\n'
             '🧳 Зарегистрированный багаж Travelpayouts Data API не подтверждает.\n\n'
             'Это ТЕСТ связи с Telegram, а не найденный билет.')
 
 
+def check_all(cfg: Settings, tg: Telegram, chat_id: int) -> None:
+    # Два независимых механизма: авиабилеты по API Travelpayouts; отельные
+    # уведомления только из писем OnlineTours и лишь после настройки почты.
+    errors = []
+    try:
+        check_once(cfg, tg, chat_id)
+    except Exception as exc:
+        LOG.error('Авиабилеты: %s: %s', type(exc).__name__, exc)
+        errors.append('Не удалось проверить авиабилеты')
+    if not credentials_enabled():
+        LOG.info('Отели: email-подписки OnlineTours ещё не подключены — пропуск.')
+    elif datetime.now(ZoneInfo('Africa/Cairo')).date() > date(2027, 1, 5):
+        LOG.info('Период отелей 29.12.2026–05.01.2027 закончился; пропуск.')
+    else:
+        try:
+            stat = poll_mailbox(lambda message: tg.send(chat_id, message))
+            LOG.info('Отели: %s', stat)
+        except Exception as exc:
+            LOG.error('Отели: %s', type(exc).__name__)
+            errors.append('Не удалось проверить почту OnlineTours')
+    if errors:
+        raise RuntimeError('; '.join(errors))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description='Монитор авиабилетов Travelpayouts для GitHub Actions')
-    parser.add_argument('--mode', choices=('check', 'test', 'flights', 'hotels'), default='check')
+    parser.add_argument('--mode', choices=('check', 'watch', 'test'), default='check',
+                        help='check: сводка цен сейчас; watch: дежурство; test: связь с Telegram')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
     cfg = Settings.from_env()
@@ -171,32 +307,16 @@ def main() -> int:
         test_telegram(tg, chat_id, cfg)
         LOG.info('Тестовое сообщение отправлено.')
         return 0
-    # Два независимых механизма: авиабилеты по API Travelpayouts; отельные
-    # уведомления только из писем OnlineTours и лишь после настройки почты.
-    errors = []
-    if args.mode in ('check', 'flights'):
-        try:
-            check_once(cfg, tg, chat_id)
-        except Exception as exc:
-            LOG.error('Авиабилеты: %s', type(exc).__name__)
-            errors.append('Не удалось проверить авиабилеты')
-    if args.mode in ('check', 'hotels'):
-        if not credentials_enabled():
-            if args.mode == 'hotels':
-                errors.append('Мониторинг отелей не подключён: HOTEL_EMAIL_ENABLED=1')
-            else:
-                LOG.info('Отели: email-подписки OnlineTours ещё не подключены — пропуск.')
-        elif datetime.now(ZoneInfo('Africa/Cairo')).date() > date(2027, 1, 5):
-            LOG.info('Период отелей 29.12.2026–05.01.2027 закончился; пропуск.')
-        else:
-            try:
-                stat = poll_mailbox(lambda message: tg.send(chat_id, message))
-                LOG.info('Отели: %s', stat)
-            except Exception as exc:
-                LOG.error('Отели: %s', type(exc).__name__)
-                errors.append('Не удалось проверить почту OnlineTours')
-    if errors:
-        raise RuntimeError('; '.join(errors))
+    if args.mode == 'check':
+        send_summary(cfg, tg, chat_id)
+        LOG.info('Сводка отправлена.')
+        return 0
+    minutes = int(os.environ.get('WATCH_MINUTES', '330'))
+    if os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+        until = datetime.now(ZoneInfo('Europe/Moscow')) + timedelta(minutes=minutes)
+        tg.send(chat_id, f'👀 Дежурю до {until:%d.%m %H:%M} МСК, проверка каждые '
+                         f'{cfg.interval_seconds // 60} мин. Напишу, если цена ниже: {limits_text(cfg)}.')
+    watch(cfg, tg, chat_id, minutes, check=lambda: check_all(cfg, tg, chat_id))
     return 0
 
 
